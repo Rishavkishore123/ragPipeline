@@ -1,0 +1,54 @@
+
+# -------------------------
+# Backend
+# -------------------------
+fastapi
+uvicorn[standard]
+python-multipart
+
+# -------------------------
+# Database
+# -------------------------
+sqlalchemy
+psycopg[binary]
+alembic
+pgvector
+
+# -------------------------
+# Authentication & Security
+# -------------------------
+PyJWT[crypto]
+pwdlib[argon2]
+
+# -------------------------
+# Configuration & Validation
+# -------------------------
+pydantic
+pydantic-settings
+python-dotenv
+
+# -------------------------
+# AI / RAG
+# -------------------------
+langchain
+langchain-core
+langchain-text-splitters
+langchain-groq
+sentence-transformers
+
+# -------------------------
+# Document Processing
+# -------------------------
+pypdf
+python-docx
+
+# -------------------------
+# Reliability
+# -------------------------
+tenacity
+
+# -------------------------
+# Testing
+# -------------------------
+pytest
+httpx
