@@ -18,6 +18,10 @@ from app.services.conversation_service import (
     get_conversation_history
 )
 
+from app.services.task_query_service import get_tasks_for_user
+
+from app.core.permissions import get_accessible_projects
+
 from app.models import (
     User,
     Project,
@@ -26,11 +30,11 @@ from app.models import (
 )
 
 
+# --------------------------------------------------
+# TASK CREATION INTENT
+# --------------------------------------------------
+
 def looks_like_task_request(question: str) -> bool:
-    """
-    Basic check to avoid calling the task-intent LLM
-    for every ordinary admin question.
-    """
     question_lower = question.lower()
 
     task_phrases = [
@@ -65,9 +69,8 @@ def prepare_task_preview(
     db: Session
 ):
     """
-    Validate the LLM-extracted task details against the database
-    and create a pending preview. This function does NOT create
-    the actual Task.
+    Validate extracted task details and create a pending preview.
+    This function does not create the actual Task.
     """
 
     if intent_data.get("needs_clarification"):
@@ -80,7 +83,6 @@ def prepare_task_preview(
             "task_preview": None
         }
 
-    # Resolve project name against actual database records.
     project_name = intent_data.get("project_name")
 
     if not isinstance(project_name, str) or not project_name.strip():
@@ -120,7 +122,6 @@ def prepare_task_preview(
             "task_preview": None
         }
 
-    # Validate task title.
     title = intent_data.get("title")
 
     if not isinstance(title, str) or len(title.strip()) < 3:
@@ -148,7 +149,6 @@ def prepare_task_preview(
             "task_preview": None
         }
 
-    # Resolve and validate the assignee.
     assigned_to = None
     assignee_email = intent_data.get("assignee_email")
 
@@ -194,7 +194,6 @@ def prepare_task_preview(
 
         assigned_to = employee.id
 
-    # Create only a pending preview.
     now = datetime.now(timezone.utc)
 
     preview = ActionPreview(
@@ -242,6 +241,228 @@ def prepare_task_preview(
     }
 
 
+# --------------------------------------------------
+# TASK QUESTION DETECTION
+# --------------------------------------------------
+
+def detect_task_question(
+    question: str,
+    user: User,
+    db: Session
+):
+    """
+    Identify simple task-related questions and their filters.
+    Project access is checked against the authenticated user.
+    """
+
+    question_lower = question.lower()
+
+    task_keywords = [
+        "task",
+        "tasks",
+        "overdue",
+        "pending task",
+        "completed task"
+    ]
+
+    if not any(word in question_lower for word in task_keywords):
+        return None
+
+    accessible_projects = get_accessible_projects(user, db)
+    all_projects = db.query(Project).all()
+
+    accessible_project_names = {
+        normalize_name(project.name): project.name
+        for project in accessible_projects
+    }
+
+    # Identify whether the question mentions a project.
+    mentioned_project = None
+
+    for project in all_projects:
+        normalized_name = normalize_name(project.name)
+
+        if normalized_name in normalize_name(question):
+            mentioned_project = project
+            break
+
+    # A project was mentioned, but the user cannot access it.
+    if (
+        mentioned_project is not None
+        and mentioned_project.id not in {
+            project.id for project in accessible_projects
+        }
+    ):
+        return {
+            "access_denied": True
+        }
+
+    project_name = (
+        mentioned_project.name
+        if mentioned_project is not None
+        else None
+    )
+
+    # Detect task status.
+    status_filter = None
+
+    statuses = [
+        "pending",
+        "in_progress",
+        "completed",
+        "blocked"
+    ]
+
+    for status_value in statuses:
+        if status_value.replace("_", " ") in question_lower:
+            status_filter = status_value
+            break
+
+    # Detect tasks assigned to the authenticated employee.
+    assigned_to_me = any(
+        phrase in question_lower
+        for phrase in [
+            "assigned to me",
+            "my tasks",
+            "tasks for me",
+            "assigned to myself"
+        ]
+    )
+
+    # Detect overdue tasks.
+    overdue_only = any(
+        phrase in question_lower
+        for phrase in [
+            "overdue",
+            "past due",
+            "late tasks"
+        ]
+    )
+
+    return {
+        "access_denied": False,
+        "project_name": project_name,
+        "status_filter": status_filter,
+        "assigned_to_me": assigned_to_me,
+        "overdue_only": overdue_only
+    }
+
+
+# --------------------------------------------------
+# TASK QUESTION ANSWERING
+# --------------------------------------------------
+
+def answer_task_question(
+    question: str,
+    user: User,
+    db: Session
+):
+    """
+    Retrieve authorized task records and build a deterministic answer.
+    Task records are not sent to the LLM.
+    """
+
+    filters = detect_task_question(
+        question=question,
+        user=user,
+        db=db
+    )
+
+    if filters is None:
+        return None
+
+    if filters["access_denied"]:
+        return {
+            "type": "task_answer",
+            "answer": (
+                "You do not have access to the project mentioned "
+                "in your question."
+            ),
+            "tasks": [],
+            "task_count": 0
+        }
+
+    tasks = get_tasks_for_user(
+        user=user,
+        db=db,
+        project_name=filters["project_name"],
+        status_filter=filters["status_filter"],
+        assigned_to_me=filters["assigned_to_me"],
+        overdue_only=filters["overdue_only"]
+    )
+
+    if not tasks:
+        return {
+            "type": "task_answer",
+            "answer": "I couldn't find any tasks matching your request.",
+            "tasks": [],
+            "task_count": 0
+        }
+
+    # Special summary: overdue tasks grouped by project.
+    question_lower = question.lower()
+
+    if (
+        filters["overdue_only"]
+        and "which projects" in question_lower
+    ):
+        project_counts = {}
+
+        for task in tasks:
+            name = task["project_name"]
+            project_counts[name] = project_counts.get(name, 0) + 1
+
+        summary = [
+            f"{name}: {count} overdue task(s)"
+            for name, count in project_counts.items()
+        ]
+
+        answer = (
+            "Here are the projects with overdue tasks:\n"
+            + "\n".join(summary)
+            + f"\n\nTotal overdue tasks: {len(tasks)}"
+        )
+
+    else:
+        answer_lines = [
+            f"I found {len(tasks)} task(s) matching your request:"
+        ]
+
+        for task in tasks[:20]:
+            line = (
+                f"\n- {task['title']}"
+                f" | Project: {task['project_name']}"
+                f" | Status: {task['status']}"
+                f" | Priority: {task['priority']}"
+            )
+
+            if task["assignee_email"]:
+                line += f" | Assigned to: {task['assignee_email']}"
+
+            if task["due_date"]:
+                line += f" | Due: {task['due_date']}"
+
+            answer_lines.append(line)
+
+        if len(tasks) > 20:
+            answer_lines.append(
+                f"\nShowing 20 of {len(tasks)} matching tasks."
+            )
+
+        answer = "\n".join(answer_lines)
+
+    return {
+        "type": "task_answer",
+        "answer": answer,
+        "tasks": tasks,
+        "task_count": len(tasks)
+    }
+
+
+# --------------------------------------------------
+# MAIN CHAT SERVICE
+# --------------------------------------------------
+
 def chat_with_assistant(
     question,
     user,
@@ -280,7 +501,7 @@ def chat_with_assistant(
         question
     )
 
-    # 4. Task-intent extraction is available only to Platform Admin.
+    # 4. Admin-only task creation preview.
     if (
         user.role == "super_admin"
         and looks_like_task_request(question)
@@ -319,7 +540,33 @@ def chat_with_assistant(
                 "retrieved_chunks": 0
             }
 
-    # 5. Normal permission-aware RAG flow.
+    # 5. Handle task-related questions.
+    task_result = answer_task_question(
+        question=question,
+        user=user,
+        db=db
+    )
+
+    if task_result is not None:
+        save_message(
+            db,
+            conversation_id,
+            "assistant",
+            task_result["answer"]
+        )
+
+        return {
+            "conversation_id": conversation_id,
+            "question": question,
+            "answer": task_result["answer"],
+            "type": task_result["type"],
+            "tasks": task_result["tasks"],
+            "task_count": task_result["task_count"],
+            "sources": [],
+            "retrieved_chunks": 0
+        }
+
+    # 6. Normal permission-aware RAG flow.
     previous_questions = [
         message["content"]
         for message in conversation_history
@@ -352,7 +599,7 @@ def chat_with_assistant(
         conversation_history=safe_conversation_history
     )
 
-    # 6. Save assistant response.
+    # 7. Save assistant response.
     save_message(
         db,
         conversation_id,
@@ -360,7 +607,7 @@ def chat_with_assistant(
         answer
     )
 
-    # 7. Prepare source citations.
+    # 8. Prepare source citations.
     sources = []
 
     for index, chunk in enumerate(retrieved_chunks, start=1):
@@ -374,7 +621,7 @@ def chat_with_assistant(
             "relevance_score": float(chunk["score"])
         })
 
-    # 8. Return normal RAG response.
+    # 9. Return normal RAG response.
     return {
         "conversation_id": conversation_id,
         "question": question,
